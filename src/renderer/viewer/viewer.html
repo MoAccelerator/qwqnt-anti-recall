@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>防撤回消息查看器</title>
+    <link rel="stylesheet" href="./viewer.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <aside class="sidebar">
+        <div class="brand-header">
+          <div class="brand-title-row">
+            <span class="brand-dot" id="brandDot"></span>
+            <h1>防撤回记录</h1>
+          </div>
+          <span class="storage-badge" id="storageBadge">读取中...</span>
+        </div>
+
+        <div class="search-wrap">
+          <input
+            id="searchInput"
+            type="search"
+            class="search-input"
+            placeholder="搜索发送者、群名或消息内容..."
+            autocomplete="off"
+          />
+        </div>
+
+        <div class="filter-tabs" id="mediaFilterTabs">
+          <button class="filter-pill active" data-filter="all">全部</button>
+          <button class="filter-pill" data-filter="image">图片</button>
+          <button class="filter-pill" data-filter="video">视频</button>
+          <button class="filter-pill" data-filter="file">文件</button>
+        </div>
+
+        <div class="session-section-title">
+          <span>已发现会话</span>
+          <button id="refreshBtn" class="ghost-btn" title="刷新最新记录">刷新</button>
+        </div>
+
+        <div class="session-list" id="sessionList"></div>
+      </aside>
+
+      <main class="main-panel">
+        <header class="feed-header">
+          <div class="feed-header-left">
+            <h2 id="activeSessionTitle">全部撤回记录</h2>
+            <span class="feed-subtitle" id="feedStats">正在加载...</span>
+          </div>
+          <div class="feed-header-actions">
+            <button id="clearFiltersBtn" class="ghost-btn hidden">清除筛选</button>
+          </div>
+        </header>
+
+        <div id="dbNotice" class="db-notice hidden">
+          当前未开启「存入数据库」，仅展示本次运行期间拦截到的撤回消息。
+        </div>
+
+        <section class="feed-list" id="feedList"></section>
+
+        <footer class="feed-footer" id="feedFooter">
+          <button id="loadMoreBtn" class="primary-btn hidden">加载更早记录</button>
+          <span id="footerHint" class="footer-hint"></span>
+        </footer>
+      </main>
+    </div>
+
+    <div id="lightbox" class="lightbox hidden" aria-hidden="true">
+      <div class="lightbox-toolbar">
+        <span id="lightboxCaption" class="lightbox-caption"></span>
+        <div class="lightbox-actions">
+          <button id="lightboxResetBtn" class="ghost-btn">重置缩放</button>
+          <button id="lightboxOpenBtn" class="ghost-btn">系统打开</button>
+          <button id="lightboxRevealBtn" class="ghost-btn">打开目录</button>
+          <button id="lightboxCloseBtn" class="ghost-btn danger">关闭 (Esc)</button>
+        </div>
+      </div>
+      <div id="lightboxStage" class="lightbox-stage">
+        <img id="lightboxImg" class="lightbox-img" alt="预览大图" draggable="false" />
+      </div>
+    </div>
+
+    <script type="module" src="./viewer.js"></script>
+  </body>
+</html>

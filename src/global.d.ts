@@ -45,9 +45,18 @@ declare global {
       getNowConfig: <T = unknown>() => Promise<T>;
       getStorageStatus: () => Promise<{ effective: 'json' | 'level'; requested: 'json' | 'ldb'; error?: string }>;
       saveConfig: <T = unknown>(newConfig: T) => Promise<void>;
+      openRecallViewer: () => Promise<void>;
       repatchCss: (callback: () => void) => void;
       recallTip: (callback: (_event: unknown, msgId: string) => void) => void;
       recallTipList: (callback: (_event: unknown, msgIds: string[]) => void) => void;
+    };
+    anti_recall_viewer: {
+      getNowConfig: <T = unknown>() => Promise<T>;
+      getStorageStatus: () => Promise<{ effective: 'json' | 'level'; requested: 'json' | 'ldb'; error?: string }>;
+      getRecalledPage: <T = unknown>(req: unknown) => Promise<T>;
+      openMediaFile: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
+      revealMediaFile: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
+      deleteRecalledRecord: (msgId: string) => Promise<{ ok: boolean }>;
     };
   }
 }

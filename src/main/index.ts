@@ -1,8 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import http from 'node:http';
-import https from 'node:https';
-import { BrowserWindow, app, dialog, ipcMain } from 'electron';
+import { BrowserWindow, app, dialog, ipcMain, shell, type WebContents } from 'electron';
+import {
+  RICH_MEDIA_DOWNLOAD_TYPE,
+  notifyRichMediaDownloadComplete,
+  setNativeMediaLogger,
+} from './nativeMedia';
+import { ImageRecoveryManager, type ImageRecoveryResult, isValidImageFile } from './imageRecovery';
+import {
+  VideoRecoveryManager,
+  hasVideoElements,
+  hydrateVideoElementsForRuntime,
+  mergeVideoFields,
+  prepareRecordVideoForStorage,
+} from './videoRecovery';
+import { queryRecalledPage, type ViewerPageRequest } from './viewerStore';
 
 type DbStorageType = 'json' | 'ldb';
 type EffectiveStorage = 'json' | 'level';
@@ -12,6 +24,10 @@ interface AntiRecallConfig {
   saveDb: boolean;
   dbStorageType: DbStorageType;
   saveImagesToDataDir: boolean;
+  preDownloadImages: boolean;
+  preDownloadVideos: boolean;
+  videoPreDownloadMaxSizeMB: number;
+  rkeyServerUrl: string;
   enableShadow: boolean;
   enableTip: boolean;
   isAntiRecallSelfMsg: boolean;
@@ -26,187 +42,17 @@ interface StorageStatus {
   error?: string;
 }
 
-interface RKeyData {
-  group_rkey: string;
-  private_rkey: string;
-  expired_time: number;
+interface CachedMsgRecord {
+  id: string;
+  sender?: string;
+  msg: any;
 }
 
-class RKeyManager {
-  private serverUrl: string;
-  private rkeyData: RKeyData = { group_rkey: '', private_rkey: '', expired_time: 0 };
-
-  constructor(serverUrl: string) {
-    this.serverUrl = serverUrl;
-  }
-
-  async getRkey(): Promise<RKeyData> {
-    if (this.isExpired()) {
-      try {
-        await this.refreshRkey();
-      } catch (e) {
-        console.log('获取 rkey 失败', e);
-      }
-    }
-    return this.rkeyData;
-  }
-
-  private isExpired(): boolean {
-    return Date.now() / 1000 > this.rkeyData.expired_time;
-  }
-
-  private async refreshRkey(): Promise<void> {
-    this.rkeyData = await this.fetchServerRkey();
-  }
-
-  private async fetchServerRkey(): Promise<RKeyData> {
-    const res = await fetch(this.serverUrl);
-    if (!res.ok) throw new Error(res.statusText);
-    return (await res.json()) as RKeyData;
-  }
-}
-
-const LEGACY_IMAGE_ORIGIN = 'https://gchat.qpic.cn';
-const NT_IMAGE_ORIGIN = 'https://multimedia.nt.qq.com.cn';
-
-class ImageDownloader {
-  private rkeyManager = new RKeyManager('https://llob.linyuchen.net/rkey');
-  private saveToDataDir: string | null = null;
-
-  constructor(opts?: { saveToDataDir?: string }) {
-    if (opts?.saveToDataDir) this.saveToDataDir = path.join(opts.saveToDataDir, 'images');
-  }
-
-  setSaveToDataDir(dataDir: string | null): void {
-    this.saveToDataDir = dataDir ? path.join(dataDir, 'images') : null;
-  }
-
-  async getImageUrl(picElement: any): Promise<string> {
-    if (!picElement) return '';
-    const originImageUrl: string | undefined = picElement.originImageUrl;
-    const md5HexStr: string | undefined = picElement.md5HexStr;
-
-    if (originImageUrl) {
-      const url = new URL(LEGACY_IMAGE_ORIGIN + originImageUrl);
-      const appid = url.searchParams.get('appid');
-
-      if (appid && ['1406', '1407'].includes(appid)) {
-        let rkey = url.searchParams.get('rkey');
-        if (rkey) return NT_IMAGE_ORIGIN + originImageUrl;
-
-        const rkeys = await this.rkeyManager.getRkey();
-        rkey = appid === '1406' ? rkeys.private_rkey : rkeys.group_rkey;
-        return NT_IMAGE_ORIGIN + originImageUrl + rkey;
-      }
-
-      return LEGACY_IMAGE_ORIGIN + originImageUrl;
-    }
-
-    if (md5HexStr) return `${LEGACY_IMAGE_ORIGIN}/gchatpic_new/0/0-0-${md5HexStr.toUpperCase()}/0`;
-
-    this.output('Pic url get error:', picElement);
-    return '';
-  }
-
-  async downloadPic(msgRecord: any): Promise<void> {
-    if (!Array.isArray(msgRecord?.elements)) return;
-
-    const msgIdStr = String(msgRecord?.msgId ?? '');
-
-    for (let idx = 0; idx < msgRecord.elements.length; idx++) {
-      const el = msgRecord.elements[idx];
-      if (!el?.picElement) continue;
-
-      const pic = el.picElement;
-      const sourcePath: string | undefined = pic.sourcePath;
-      if (!sourcePath) continue;
-
-      const thumbMap = new Map<number, string>([
-        [0, sourcePath],
-        [198, sourcePath],
-        [720, sourcePath],
-      ]);
-
-      const url = await this.getImageUrl(pic);
-      this.output('Download lost pic(s)... url=', url, 'msgId=', msgIdStr, 'to=', sourcePath);
-
-      let tooSmall = false;
-      try {
-        tooSmall = fs.statSync(sourcePath).size <= 100;
-      } catch {
-        // ignore
-      }
-
-      if (!fs.existsSync(sourcePath) || tooSmall) {
-        this.output('Download pic:', url, ' to ', sourcePath);
-        const data = await this.request(url);
-        try {
-          JSON.parse(data.toString());
-          this.output('Picture already expired.', url, sourcePath);
-        } catch {
-          fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
-          fs.writeFileSync(sourcePath, data);
-          await this.copyToDataDir(data, msgIdStr, sourcePath, idx);
-        }
-      } else {
-        this.output('Pic already existed, skip.', sourcePath);
-        if (this.saveToDataDir) {
-          await this.copyToDataDir(fs.readFileSync(sourcePath), msgIdStr, sourcePath, idx);
-        }
-      }
-
-      if (pic?.thumbPath && (Array.isArray(pic.thumbPath) || pic.thumbPath instanceof Object)) {
-        pic.thumbPath = thumbMap;
-      }
-    }
-  }
-
-  private async copyToDataDir(data: Buffer, msgId: string, sourcePath: string, idx: number): Promise<void> {
-    if (!this.saveToDataDir) return;
-    try {
-      fs.mkdirSync(this.saveToDataDir, { recursive: true });
-      const ext = path.extname(sourcePath) || '.jpg';
-      const base = path.basename(sourcePath, ext).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
-      const out = path.join(this.saveToDataDir, `${msgId}_${idx}_${base}${ext}`);
-      if (!fs.existsSync(out)) {
-        fs.writeFileSync(out, data);
-        this.output('Saved recalled image to data dir:', out);
-      }
-    } catch (e) {
-      this.output('Failed to copy image to data dir:', e);
-    }
-  }
-
-  private async request(url: string): Promise<Buffer> {
-    return await new Promise((resolve, reject) => {
-      const client = url.startsWith('https') ? https : http;
-      const req = client.get(url);
-
-      req.on('error', err => {
-        this.output('Download error', err);
-        reject(err);
-      });
-
-      req.on('response', res => {
-        if (res.statusCode && res.statusCode >= 300 && res.statusCode <= 399 && res.headers.location) {
-          resolve(this.request(res.headers.location));
-          return;
-        }
-
-        const chunks: Buffer[] = [];
-        res.on('error', err => {
-          this.output('Download error', err);
-          reject(err);
-        });
-        res.on('data', c => chunks.push(Buffer.from(c)));
-        res.on('end', () => resolve(Buffer.concat(chunks)));
-      });
-    });
-  }
-
-  private output(...args: unknown[]): void {
-    console.log('\x1B[32m%s\x1B[0m', 'Anti-Recall:', ...args);
-  }
+interface PatchedWindowMeta {
+  win: BrowserWindow;
+  originalSend: (channel: string, ...args: any[]) => any;
+  lastNtApiChannel?: string;
+  lastNtApiEventName?: string;
 }
 
 console.log('%c[Anti-Recall]', 'background:#ffdc00;color:#000000D9;padding:2px 4px;border-radius:4px;', 'Main loaded');
@@ -230,14 +76,46 @@ const imagesDir = path.join(dataDir, 'images');
 
 const jsonDbPath = path.join(dataDir, 'qq-recalled-db.json');
 const levelDbPath = path.join(dataDir, 'qq-recalled-db.ldb');
+const logFilePath = path.join(dataDir, 'anti-recall.log');
 
-const imageDownloader = new ImageDownloader();
+function formatLogArg(arg: unknown): string {
+  if (typeof arg === 'string') return arg;
+  if (arg instanceof Error) return `${arg.name}: ${arg.message}`;
+  try {
+    return JSON.stringify(arg);
+  } catch {
+    return String(arg);
+  }
+}
+
+function log(...args: unknown[]): void {
+  console.log('\x1B[32m%s\x1B[0m', 'Anti-Recall:', ...args);
+  try {
+    if (fs.existsSync(logFilePath) && fs.statSync(logFilePath).size > 512 * 1024) {
+      fs.renameSync(logFilePath, `${logFilePath}.old`);
+    }
+    const line = `${new Date().toISOString()} ${args.map(formatLogArg).join(' ')}\n`;
+    fs.appendFileSync(logFilePath, line, 'utf-8');
+  } catch {
+    // ignore file logging errors
+  }
+}
+
+setNativeMediaLogger(log);
+const imageRecovery = new ImageRecoveryManager(dataDir, log);
+const videoRecovery = new VideoRecoveryManager(dataDir, log);
+let viewerWindow: BrowserWindow | null = null;
+const recentRecallLogMap = new Map<string, number>();
 
 const DEFAULT_CONFIG: AntiRecallConfig = {
   mainColor: '#ff6d6d',
   saveDb: false,
   dbStorageType: 'ldb',
   saveImagesToDataDir: false,
+  preDownloadImages: false,
+  preDownloadVideos: true,
+  videoPreDownloadMaxSizeMB: 50,
+  rkeyServerUrl: '',
   enableShadow: true,
   enableTip: true,
   isAntiRecallSelfMsg: false,
@@ -265,8 +143,16 @@ function readConfig(): AntiRecallConfig {
   return JSON.parse(fs.readFileSync(configPath, 'utf-8')) as AntiRecallConfig;
 }
 
-function updateImageSaveDir(): void {
-  imageDownloader.setSaveToDataDir(config.saveImagesToDataDir ? dataDir : null);
+function syncImageRecoveryConfig(): void {
+  imageRecovery.configure({
+    saveImagesToDataDir: config.saveImagesToDataDir === true,
+    rkeyServerUrl: config.rkeyServerUrl ?? '',
+  });
+  videoRecovery.configure({
+    preDownloadVideos: config.preDownloadVideos !== false,
+    videoPreDownloadMaxSizeMB: config.videoPreDownloadMaxSizeMB ?? 50,
+    saveImagesToDataDir: config.saveImagesToDataDir === true,
+  });
 }
 
 async function tryOpenLevelDb(): Promise<boolean> {
@@ -333,200 +219,577 @@ async function ensureStorageReady(): Promise<void> {
   await ensureJsonDbLoaded();
 }
 
-async function saveToDb(record: any): Promise<void> {
+async function saveToDb(record: CachedMsgRecord, overwrite = false): Promise<void> {
   if (!config.saveDb) return;
   await ensureStorageReady();
 
+  const storableRecord = prepareRecordVideoForStorage(record, imagesDir, config.saveImagesToDataDir === true);
+
   if (effectiveStorage === 'level' && levelDb) {
+    if (!overwrite) {
+      try {
+        await levelDb.get(storableRecord.id);
+        return;
+      } catch {
+        // not found, proceed to put
+      }
+    }
     try {
-      await levelDb.get(record.id);
-    } catch {
-      await levelDb.put(record.id, JSON.stringify(record));
+      await levelDb.put(storableRecord.id, JSON.stringify(storableRecord));
+    } catch (e) {
+      log('Failed saving record to LevelDB:', storableRecord.id, e);
     }
     return;
   }
 
   if (!jsonDb) return;
-  if (!(record.id in jsonDb)) {
-    jsonDb[record.id] = record;
+  if (overwrite || !(storableRecord.id in jsonDb)) {
+    jsonDb[storableRecord.id] = storableRecord;
     flushJsonDb();
   }
 }
 
-async function readFromDb(id: string): Promise<any | null> {
+async function readFromDb(id: string): Promise<CachedMsgRecord | null> {
   if (!config.saveDb) return null;
   await ensureStorageReady();
 
   if (effectiveStorage === 'level' && levelDb) {
     try {
       const v = await levelDb.get(id);
-      return JSON.parse(v);
+      return JSON.parse(v) as CachedMsgRecord;
     } catch {
       return null;
     }
   }
 
   if (!jsonDb) return null;
-  return (jsonDb as any)[id] ?? null;
+  return ((jsonDb as any)[id] as CachedMsgRecord) ?? null;
 }
 
-const msgFlowCache: Array<{ id: string; sender?: string; msg: any }> = [];
-const recalledCache: Array<{ id: string; sender?: string; msg: any }> = [];
+const msgFlowCache: CachedMsgRecord[] = [];
+const recalledCache: CachedMsgRecord[] = [];
+const patchedWindowMap = new Map<number, PatchedWindowMeta>();
 
-const patchedWindows: BrowserWindow[] = [];
+function cloneMsgValue(val: any): any {
+  if (val === null || typeof val !== 'object') return val;
+  if (val instanceof Uint8Array) return new Uint8Array(val);
+  if (Buffer.isBuffer(val)) return Buffer.from(val);
+  if (val instanceof Map) {
+    const m = new Map();
+    for (const [k, v] of val.entries()) m.set(k, cloneMsgValue(v));
+    return m;
+  }
+  if (Array.isArray(val)) return val.map(cloneMsgValue);
+
+  const out: Record<string, any> = {};
+  for (const k of Object.keys(val)) {
+    out[k] = cloneMsgValue(val[k]);
+  }
+  return out;
+}
+
+function isRevokeMsg(msg: any): boolean {
+  if (!msg || msg.msgType !== 5 || msg.subMsgType !== 4) return false;
+  const revoke = msg.elements?.[0]?.grayTipElement?.revokeElement;
+  if (!revoke) return false;
+  return config.isAntiRecallSelfMsg || !revoke.isSelfOperate;
+}
+
+function hasPicElements(msg: any): boolean {
+  return Array.isArray(msg?.elements) && msg.elements.some((el: any) => Boolean(el?.picElement));
+}
+
+function mergePicFields(prevMsg: any, nextMsg: any): any {
+  if (!Array.isArray(prevMsg?.elements) || !Array.isArray(nextMsg?.elements)) return nextMsg;
+
+  for (let i = 0; i < nextMsg.elements.length; i++) {
+    const nextPic = nextMsg.elements[i]?.picElement;
+    if (!nextPic) continue;
+
+    const prevEl =
+      prevMsg.elements.find((e: any) => e?.elementId && e.elementId === nextMsg.elements[i]?.elementId) ??
+      prevMsg.elements[i];
+    const prevPic = prevEl?.picElement;
+    if (!prevPic) continue;
+
+    if (!nextPic.originImageUrl && prevPic.originImageUrl) nextPic.originImageUrl = prevPic.originImageUrl;
+    if (!nextPic.fileUuid && prevPic.fileUuid) nextPic.fileUuid = prevPic.fileUuid;
+    if (!nextPic.md5HexStr && prevPic.md5HexStr) nextPic.md5HexStr = prevPic.md5HexStr;
+    if (!nextPic.sourcePath && prevPic.sourcePath) nextPic.sourcePath = prevPic.sourcePath;
+    if (
+      (!nextPic.thumbPath || (nextPic.thumbPath instanceof Map && nextPic.thumbPath.size === 0)) &&
+      prevPic.thumbPath instanceof Map &&
+      prevPic.thumbPath.size > 0
+    ) {
+      nextPic.thumbPath = new Map(prevPic.thumbPath);
+    }
+  }
+  return nextMsg;
+}
+
+function upsertMsgFlowCache(msg: any): void {
+  if (!msg?.msgId || isRevokeMsg(msg)) return;
+  const msgId = String(msg.msgId);
+  const idx = msgFlowCache.findIndex(x => x.id === msgId);
+  if (idx === -1) {
+    msgFlowCache.push({ id: msgId, sender: msg.peerUid, msg });
+  } else {
+    const mergedPic = mergePicFields(msgFlowCache[idx].msg, msg);
+    const merged = mergeVideoFields(msgFlowCache[idx].msg, mergedPic);
+    msgFlowCache[idx] = { id: msgId, sender: msg.peerUid ?? msgFlowCache[idx].sender, msg: merged };
+  }
+
+  if (config.enablePeriodicCleanup) {
+    if (config.maxMsgSaveLimit == null) config.maxMsgSaveLimit = 10_000;
+    if (config.deleteMsgCountPerTime == null) config.deleteMsgCountPerTime = 500;
+    if (msgFlowCache.length > config.maxMsgSaveLimit) {
+      msgFlowCache.splice(0, config.deleteMsgCountPerTime);
+    }
+  }
+}
+
+function upsertRecalledCache(record: CachedMsgRecord): void {
+  const idx = recalledCache.findIndex(x => x.id === record.id);
+  if (idx === -1) recalledCache.push(record);
+  else recalledCache[idx] = record;
+}
+
+/**
+ * Looks up ONLY already-confirmed recalled messages (never promotes normal msgFlowCache entries).
+ */
+function findConfirmedRecalledInMemory(msgId: string): CachedMsgRecord | null {
+  return recalledCache.find(x => x.id === msgId) ?? null;
+}
+
+/**
+ * Only called when a genuine revoke gray-tip message (isRevokeMsg === true) has been confirmed.
+ * Resolves the original message from recalledCache -> msgFlowCache -> DB and promotes it into recalledCache.
+ */
+async function promoteOriginalForRecall(msgId: string): Promise<{ record: CachedMsgRecord; source: string } | null> {
+  const fromRecalled = recalledCache.find(x => x.id === msgId);
+  if (fromRecalled) return { record: fromRecalled, source: 'old msg' };
+
+  const fromFlow = msgFlowCache.find(x => x.id === msgId);
+  if (fromFlow) {
+    upsertRecalledCache(fromFlow);
+    return { record: fromFlow, source: 'msgFlow' };
+  }
+
+  const fromDb = await readFromDb(msgId);
+  if (fromDb) {
+    upsertRecalledCache(fromDb);
+    return { record: fromDb, source: 'dbMsg' };
+  }
+
+  return null;
+}
+
+function applyRecoveredMsgToSlot(targetSlot: any, recovered: any): void {
+  for (const k in recovered) {
+    if (['msgSeq', 'cntSeq', 'clientSeq', 'sendStatus', 'emojiLikesList'].includes(k)) continue;
+
+    const v = recovered[k];
+    const old = targetSlot[k];
+
+    let next = v;
+    if (['msgAttrs', 'msgMeta', 'generalFlags'].includes(k) && v && typeof v === 'object' && old && typeof old === 'object') {
+      for (const kk in old) {
+        if (Object.prototype.hasOwnProperty.call(old, kk)) delete old[kk];
+      }
+      next = Object.assign(old, v);
+    }
+
+    targetSlot[k] = next;
+  }
+}
+
+function pushLateImageRefreshToWindow(
+  meta: PatchedWindowMeta,
+  recoveredMsg: any,
+  results: ImageRecoveryResult[],
+): void {
+  if (!meta?.win || meta.win.isDestroyed()) return;
+  const wcId = meta.win.webContents.id;
+  const channel = meta.lastNtApiChannel ?? `RM_IPCFROM_MAIN${wcId}`;
+  const eventName = meta.lastNtApiEventName ?? `ns-ntApi-${wcId}`;
+  const msgId = String(recoveredMsg?.msgId ?? '');
+
+  try {
+    // 1. Emit synthetic onRichMediaDownloadComplete for each newly recovered element
+    for (const r of results) {
+      if (!r.recovered || !r.resolvedPath || !isValidImageFile(r.resolvedPath)) continue;
+      let fileSize = '0';
+      try {
+        fileSize = String(fs.statSync(r.resolvedPath).size);
+      } catch {
+        // ignore
+      }
+
+      for (const pair of [
+        { downType: RICH_MEDIA_DOWNLOAD_TYPE.ORIGINAL, thumbSize: 0 },
+        { downType: RICH_MEDIA_DOWNLOAD_TYPE.THUMB, thumbSize: 720 },
+        { downType: RICH_MEDIA_DOWNLOAD_TYPE.THUMB, thumbSize: 198 },
+      ]) {
+        meta.originalSend(
+          channel,
+          { type: 'request', eventName },
+          {
+            cmdName: 'nodeIKernelMsgListener/onRichMediaDownloadComplete',
+            cmdType: 'event',
+            payload: {
+              notifyInfo: {
+                fileModelId: '0',
+                msgElementId: r.elementId,
+                msgId,
+                fileId: '',
+                fileProgress: fileSize,
+                fileSpeed: 0,
+                fileErrCode: 0,
+                fileErrMsg: '',
+                fileDownType: pair.downType,
+                thumbSize: pair.thumbSize,
+                filePath: r.resolvedPath,
+                saveAsPath: '',
+                totalSize: fileSize,
+                trasferStatus: 4,
+                step: 0,
+                commonFileInfo: null,
+                fileSrvErrCode: 0,
+                clientMsg: '',
+                businessId: 0,
+                userTotalSpacePerDay: '0',
+                userUsedSpacePerDay: '0',
+                msgRecord: null,
+                chatType: Number(recoveredMsg?.chatType ?? 2),
+              },
+            },
+          },
+        );
+      }
+    }
+
+    // 2. Also emit onMsgInfoListUpdate with the refreshed recovered message so Vue re-renders the bubble
+    meta.originalSend(
+      channel,
+      { type: 'request', eventName },
+      {
+        cmdName: 'nodeIKernelMsgListener/onMsgInfoListUpdate',
+        cmdType: 'event',
+        payload: { msgList: [cloneMsgValue(recoveredMsg)] },
+      },
+    );
+
+    if (msgId) {
+      meta.originalSend('LiteLoader.anti_recall.mainWindow.recallTip', msgId);
+    }
+  } catch (e) {
+    log('Failed pushing late image refresh to window:', e);
+  }
+}
 
 function broadcast(channel: string): void {
-  for (const win of patchedWindows) {
-    if (win.isDestroyed()) continue;
-    win.webContents.send(channel);
+  for (const meta of patchedWindowMap.values()) {
+    if (meta.win.isDestroyed()) continue;
+    meta.originalSend(channel);
   }
+}
+
+let ipcDownloadAssistInstalled = false;
+
+function setupIpcDownloadAssist(): void {
+  if (ipcDownloadAssistInstalled) return;
+  const interceptor = (globalThis as any).IpcInterceptor;
+  if (!interceptor) return;
+  ipcDownloadAssistInstalled = true;
+
+  // Also observe onRichMediaDownloadComplete via IpcInterceptor in case a window wasn't patched yet
+  if (typeof interceptor.onIpcSend === 'function') {
+    interceptor.onIpcSend((...args: any[]) => {
+      try {
+        const wrapper = args?.[2];
+        if (wrapper?.cmdName?.includes('onRichMediaDownloadComplete') && wrapper?.payload?.notifyInfo) {
+          notifyRichMediaDownloadComplete(wrapper.payload.notifyInfo);
+        }
+      } catch {
+        // ignore
+      }
+    });
+  }
+
+  // When renderer requests downloadRichMedia for a recalled message (e.g. scrolling to or clicking a recalled image),
+  // QQNT's DB already replaced that msgId with a grayTip so native downloadRichMedia fails.
+  // Assist it transparently via our saved msgRecord + native downloadRichMediaInVisit!
+  if (typeof interceptor.onIpcReceive === 'function') {
+    interceptor.onIpcReceive((...legacyArgs: any[]) => {
+      try {
+        const event = legacyArgs?.[0];
+        const body = legacyArgs?.[3]?.[1];
+        if (!body?.cmdName || !String(body.cmdName).includes('nodeIKernelMsgService/downloadRichMedia')) return;
+
+        const payloadItem = Array.isArray(body.payload) ? body.payload[0] : null;
+        const getReq = payloadItem?.getReq ?? payloadItem;
+        const msgId = getReq?.msgId ? String(getReq.msgId) : '';
+        if (!msgId) return;
+
+        const senderWc = event?.sender as WebContents | undefined;
+        const senderId = senderWc && !senderWc.isDestroyed() ? senderWc.id : undefined;
+
+        void (async () => {
+          // STRICT: Only assist messages ALREADY confirmed as recalled in this session (in recalledCache).
+          // Never look up normal messages in msgFlowCache or promote them to recalledCache!
+          const confirmed = findConfirmedRecalledInMemory(msgId);
+          if (!confirmed?.msg || !hasPicElements(confirmed.msg)) return;
+
+          const recovered = { ...cloneMsgValue(confirmed.msg), isOnlineMsg: true };
+          const { results } = await imageRecovery.recoverMessageImages(recovered, {
+            preferredPeerId: senderId,
+          });
+          if (!results.some(r => r.recovered)) return;
+
+          const updatedRec: CachedMsgRecord = {
+            id: confirmed.id,
+            sender: confirmed.sender,
+            msg: cloneMsgValue(recovered),
+          };
+          upsertRecalledCache(updatedRec);
+          if (config.saveDb) await saveToDb(updatedRec, true);
+
+          if (senderId != null) {
+            const meta = patchedWindowMap.get(senderId);
+            if (meta) pushLateImageRefreshToWindow(meta, recovered, results);
+          }
+        })();
+      } catch {
+        // ignore
+      }
+    });
+  }
+
+  log('Installed IPC recalled-media download assist via qwqnt-ipc-interceptor');
 }
 
 function patchWindow(win: BrowserWindow): void {
   if (!win?.webContents || win.isDestroyed()) return;
+  if (viewerWindow && win === viewerWindow) return;
   const wc: any = win.webContents;
   if (wc.__antiRecallPatched) return;
   wc.__antiRecallPatched = true;
-  patchedWindows.push(win);
 
-  const originalSend: any = wc.__qqntim_original_object?.send ?? wc.send.bind(wc);
+  const originalSend: (channel: string, ...args: any[]) => any =
+    wc.__qqntim_original_object?.send?.bind(wc) ?? wc.send.bind(wc);
+
+  const meta: PatchedWindowMeta = { win, originalSend };
+  patchedWindowMap.set(wc.id, meta);
+  win.on('closed', () => {
+    patchedWindowMap.delete(wc.id);
+  });
+
+  setupIpcDownloadAssist();
 
   const wrappedSend = async (channel: string, ...args: any[]): Promise<any> => {
     try {
+      if (
+        channel.startsWith('RM_IPCFROM_MAIN') &&
+        typeof args[1]?.cmdName === 'string' &&
+        args[1].cmdName.startsWith('nodeIKernel')
+      ) {
+        meta.lastNtApiChannel = channel;
+        if (typeof args[0]?.eventName === 'string') {
+          meta.lastNtApiEventName = args[0].eventName;
+        }
+      }
+
       if (args.length >= 2) {
-        // msgList update: used to build recalled list on scroll.
+        // 1. Forward native download completion events to our waiter registry
+        if (
+          args[1]?.cmdName &&
+          String(args[1].cmdName).includes('onRichMediaDownloadComplete') &&
+          args[1]?.payload?.notifyInfo
+        ) {
+          notifyRichMediaDownloadComplete(args[1].payload.notifyInfo);
+        }
+
+        // 2. msgList update: history load / scroll recovery + caching non-recalled history msgs
         const hasMsgListUpdate = args.some(
           x => x && Object.prototype.hasOwnProperty.call(x, 'msgList') && Array.isArray(x.msgList) && x.msgList.length > 0,
         );
 
-        if (hasMsgListUpdate) {
+        if (hasMsgListUpdate && Array.isArray(args[1]?.msgList)) {
           let peerUid = '';
-          const recalledIndex: number[] = [];
+          const recalledIndices: number[] = [];
 
-          for (const i in args[1].msgList) {
+          for (let i = 0; i < args[1].msgList.length; i++) {
             const msg = args[1].msgList[i];
-            peerUid = msg.peerUid;
-            if (
-              msg.msgType === 5 &&
-              msg.subMsgType === 4 &&
-              msg.elements?.[0]?.grayTipElement?.revokeElement &&
-              (config.isAntiRecallSelfMsg || !msg.elements[0].grayTipElement.revokeElement.isSelfOperate)
-            ) {
-              recalledIndex.push(Number(i));
+            if (msg?.peerUid) peerUid = msg.peerUid;
+            if (isRevokeMsg(msg)) {
+              recalledIndices.push(i);
+            } else if (msg?.msgId) {
+              // Cache normal history messages so subsequent recalls within the 2-min window are captured too
+              upsertMsgFlowCache(msg);
             }
           }
 
-          recalledIndex.sort((a, b) => b - a);
+          if (recalledIndices.length > 0) {
+            await Promise.all(
+              recalledIndices.map(async idx => {
+                const recalledSlot = args[1].msgList[idx];
+                const msgId = String(recalledSlot.msgId);
+                const found = await promoteOriginalForRecall(msgId);
+                if (!found?.record?.msg || typeof found.record.msg !== 'object') return;
 
-          for (const i of recalledIndex) {
-            const recalled = args[1].msgList[i];
-            const msgId = String(recalled.msgId);
+                const recovered = { ...cloneMsgValue(found.record.msg), isOnlineMsg: true };
+                if (hasVideoElements(recovered)) {
+                  hydrateVideoElementsForRuntime(recovered, imagesDir);
+                }
+                const { completed, results } = await imageRecovery.recoverMessageImages(recovered, {
+                  waitBudgetMs: 3000,
+                  preferredPeerId: wc.id,
+                  onLateComplete: lateResults => {
+                    const updatedRec: CachedMsgRecord = {
+                      id: msgId,
+                      sender: found.record.sender ?? recovered.peerUid,
+                      msg: cloneMsgValue(recovered),
+                    };
+                    upsertRecalledCache(updatedRec);
+                    if (config.saveDb) void saveToDb(updatedRec, true);
+                    pushLateImageRefreshToWindow(meta, recovered, lateResults);
+                  },
+                });
 
-            const fromFlow = msgFlowCache.find(x => x.id === msgId);
-            const fromRecalled = recalledCache.find(x => x.id === msgId);
-            const fromDb = await readFromDb(msgId);
-
-            let record: any = null;
-            let source = '';
-
-            if (fromRecalled) {
-              record = fromRecalled;
-              source = 'old msg';
-            } else if (fromFlow) {
-              if (!fromRecalled) recalledCache.push(fromFlow);
-              record = fromFlow;
-              source = 'msgFlow';
-            } else if (fromDb) {
-              if (!fromRecalled) recalledCache.push(fromDb);
-              record = fromDb;
-              source = 'dbMsg';
-            }
-
-            if (record?.msg && typeof record.msg === 'object') {
-              const recovered = { ...record.msg, isOnlineMsg: true };
-              await imageDownloader.downloadPic(recovered);
-              log('Detected recall, intercepted and recovered from ' + source);
-
-              for (const k in recovered) {
-                if (['msgSeq', 'cntSeq', 'clientSeq', 'sendStatus', 'emojiLikesList'].includes(k)) continue;
-
-                const v = (recovered as any)[k];
-                const old = recalled[k];
-
-                let next = v;
-                if (['msgAttrs', 'msgMeta', 'generalFlags'].includes(k) && v && typeof v === 'object' && old && typeof old === 'object') {
-                  for (const kk in old) {
-                    if (Object.prototype.hasOwnProperty.call(old, kk)) delete old[kk];
-                  }
-                  next = Object.assign(old, v);
+                if (completed && results.some(r => r.recovered)) {
+                  const updatedRec: CachedMsgRecord = {
+                    id: msgId,
+                    sender: found.record.sender ?? recovered.peerUid,
+                    msg: cloneMsgValue(recovered),
+                  };
+                  upsertRecalledCache(updatedRec);
+                  if (config.saveDb) void saveToDb(updatedRec, true);
                 }
 
-                recalled[k] = next;
-              }
-            }
+                log(`Detected recall, intercepted and recovered from ${found.source} (msgId=${msgId})`);
+                applyRecoveredMsgToSlot(recalledSlot, recovered);
+              }),
+            );
           }
 
-          wc.send(
+          originalSend(
             'LiteLoader.anti_recall.mainWindow.recallTipList',
             recalledCache.filter(x => x.sender === peerUid || x?.sender == null).map(x => x.id),
           );
         }
 
-        // cmdName update: used to detect realtime recall and cache incoming messages.
+        // 3. cmdName update: realtime recall detection & incoming message caching
         const hasCmd = args.some(x => x && Object.prototype.hasOwnProperty.call(x, 'cmdName') && x.cmdName != null);
         if (hasCmd) {
           const payloadWrapper = args[1];
           if (!payloadWrapper) return originalSend(channel, ...args);
 
+          const cmdName = String(payloadWrapper.cmdName ?? '');
+
           if (
-            payloadWrapper.cmdName &&
-            (payloadWrapper.cmdName.includes('onMsgInfoListUpdate') || payloadWrapper.cmdName.includes('onActiveMsgInfoUpdate')) &&
-            payloadWrapper.payload?.msgList instanceof Array &&
-            payloadWrapper.payload.msgList[0]?.msgType === 5 &&
-            payloadWrapper.payload.msgList[0]?.subMsgType === 4
+            (cmdName.includes('onMsgInfoListUpdate') || cmdName.includes('onActiveMsgInfoUpdate')) &&
+            Array.isArray(payloadWrapper.payload?.msgList)
           ) {
-            const recallMsg = payloadWrapper.payload.msgList[0];
-            const revoke = recallMsg.elements?.[0]?.grayTipElement?.revokeElement;
-            if (revoke && (config.isAntiRecallSelfMsg || !revoke.isSelfOperate)) {
-              const recallId = String(recallMsg.msgId);
-              wc.send('LiteLoader.anti_recall.mainWindow.recallTip', recallId);
+            const msgList: any[] = payloadWrapper.payload.msgList;
+            const interceptedMsgs: Array<{ msgId: string; record: CachedMsgRecord }> = [];
 
-              const cached = msgFlowCache.find(x => x.id === recallId);
-              const already = recalledCache.find(x => x.id === recallId);
-              if (cached && !already) {
-                recalledCache.push(cached);
-                if (config.saveDb) await saveToDb(cached);
+            for (let i = msgList.length - 1; i >= 0; i--) {
+              const item = msgList[i];
+              if (isRevokeMsg(item)) {
+                const recallId = String(item.msgId);
+                originalSend('LiteLoader.anti_recall.mainWindow.recallTip', recallId);
+
+                const found = await promoteOriginalForRecall(recallId);
+                if (found?.record) {
+                  upsertRecalledCache(found.record);
+                  if (config.saveDb) await saveToDb(found.record, false);
+                  interceptedMsgs.push({ msgId: recallId, record: found.record });
+                }
+
+                msgList.splice(i, 1);
+                const nowMs = Date.now();
+                const lastLogged = recentRecallLogMap.get(recallId) ?? 0;
+                if (nowMs - lastLogged > 2000) {
+                  recentRecallLogMap.set(recallId, nowMs);
+                  if (recentRecallLogMap.size > 200) {
+                    const firstKey = recentRecallLogMap.keys().next().value;
+                    if (firstKey) recentRecallLogMap.delete(firstKey);
+                  }
+                  log('Detected recall, intercepted:', recallId);
+                }
+              } else if (item?.msgId) {
+                upsertMsgFlowCache(item);
               }
+            }
 
-              await imageDownloader.downloadPic(cached?.msg);
-              await imageDownloader.downloadPic(already?.msg);
-
+            if (msgList.length === 0 && interceptedMsgs.length > 0) {
               args[1].cmdName = 'none';
-              args[1].payload.msgList.pop();
-              log('Detected recall, intercepted');
+            }
+
+            // Recover images & videos for all intercepted recalls right away
+            if (interceptedMsgs.length > 0) {
+              await Promise.all(
+                interceptedMsgs.map(async ({ msgId, record }) => {
+                  if (!record?.msg) return;
+                  if (hasVideoElements(record.msg)) {
+                    const videoCopy = cloneMsgValue(record.msg);
+                    videoRecovery.recoverRecalledVideos(videoCopy, wc.id);
+                    const updatedVideoRec: CachedMsgRecord = {
+                      id: msgId,
+                      sender: record.sender ?? videoCopy.peerUid,
+                      msg: videoCopy,
+                    };
+                    upsertRecalledCache(updatedVideoRec);
+                    if (config.saveDb) await saveToDb(updatedVideoRec, true);
+                  }
+                  if (!hasPicElements(record.msg)) return;
+                  const recovered = { ...cloneMsgValue(record.msg), isOnlineMsg: true };
+                  const { completed, results } = await imageRecovery.recoverMessageImages(recovered, {
+                    waitBudgetMs: 3500,
+                    preferredPeerId: wc.id,
+                    onLateComplete: lateResults => {
+                      const updatedRec: CachedMsgRecord = {
+                        id: msgId,
+                        sender: record.sender ?? recovered.peerUid,
+                        msg: cloneMsgValue(recovered),
+                      };
+                      upsertRecalledCache(updatedRec);
+                      if (config.saveDb) void saveToDb(updatedRec, true);
+                      pushLateImageRefreshToWindow(meta, recovered, lateResults);
+                    },
+                  });
+
+                  if (completed && results.some(r => r.recovered)) {
+                    const updatedRec: CachedMsgRecord = {
+                      id: msgId,
+                      sender: record.sender ?? recovered.peerUid,
+                      msg: cloneMsgValue(recovered),
+                    };
+                    upsertRecalledCache(updatedRec);
+                    if (config.saveDb) await saveToDb(updatedRec, true);
+                    // Refresh live view if the original bubble in the current window was still showing a spinner
+                    pushLateImageRefreshToWindow(meta, recovered, results);
+                  }
+                }),
+              );
             }
           } else if (
-            (payloadWrapper.cmdName &&
-              payloadWrapper.payload &&
-              (payloadWrapper.cmdName.includes('onRecvMsg') || payloadWrapper.cmdName.includes('onRecvActiveMsg')) &&
-              payloadWrapper.payload.msgList instanceof Array) ||
-            (payloadWrapper.cmdName && payloadWrapper.cmdName.includes('onAddSendMsg') && payloadWrapper.payload?.msgRecord != null) ||
-            (payloadWrapper.cmdName && payloadWrapper.cmdName.includes('onMsgInfoListUpdate') && payloadWrapper.payload?.msgList instanceof Array)
+            (payloadWrapper.payload &&
+              (cmdName.includes('onRecvMsg') || cmdName.includes('onRecvActiveMsg')) &&
+              Array.isArray(payloadWrapper.payload.msgList)) ||
+            (cmdName.includes('onAddSendMsg') && payloadWrapper.payload?.msgRecord != null)
           ) {
-            const list: any[] = payloadWrapper.payload.msgList instanceof Array ? payloadWrapper.payload.msgList : [payloadWrapper.payload.msgRecord];
-            for (const msg of list) {
-              const msgId = String(msg.msgId);
-              let idx = msgFlowCache.findIndex(x => x.id === msgId);
-              if (idx === -1) {
-                msgFlowCache.push({ id: msgId, sender: msg.peerUid, msg });
-                idx = msgFlowCache.length - 1;
-              }
-              msgFlowCache[idx] = { id: msgId, sender: msg.peerUid, msg };
+            const list: any[] = Array.isArray(payloadWrapper.payload.msgList)
+              ? payloadWrapper.payload.msgList
+              : [payloadWrapper.payload.msgRecord];
 
-              if (config.enablePeriodicCleanup) {
-                if (config.maxMsgSaveLimit == null) config.maxMsgSaveLimit = 10_000;
-                if (config.deleteMsgCountPerTime == null) config.deleteMsgCountPerTime = 500;
-                if (msgFlowCache.length > config.maxMsgSaveLimit) msgFlowCache.splice(0, config.deleteMsgCountPerTime);
+            for (const msg of list) {
+              upsertMsgFlowCache(msg);
+              if (config.preDownloadImages && hasPicElements(msg)) {
+                imageRecovery.enqueuePreDownload(msg);
+              }
+              if (config.preDownloadVideos !== false && hasVideoElements(msg)) {
+                videoRecovery.enqueuePreDownload(msg, wc.id);
               }
             }
           }
@@ -549,8 +812,38 @@ function patchWindow(win: BrowserWindow): void {
   log('NTQQ Anti-Recall patched for window:', win.id);
 }
 
-function log(...args: unknown[]): void {
-  console.log('\x1B[32m%s\x1B[0m', 'Anti-Recall:', ...args);
+function openRecallViewerWindow(): void {
+  if (viewerWindow && !viewerWindow.isDestroyed()) {
+    if (viewerWindow.isMinimized()) viewerWindow.restore();
+    viewerWindow.focus();
+    return;
+  }
+
+  const preloadPath = path.resolve(__dirname, '../preload/viewer.cjs');
+  const htmlPath = path.resolve(__dirname, '../renderer/viewer.html');
+
+  viewerWindow = new BrowserWindow({
+    width: 1060,
+    height: 720,
+    minWidth: 780,
+    minHeight: 540,
+    title: '防撤回消息查看器',
+    backgroundColor: '#111218',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: false,
+    },
+  });
+
+  viewerWindow.setMenuBarVisibility(false);
+  viewerWindow.on('closed', () => {
+    viewerWindow = null;
+  });
+
+  void viewerWindow.loadFile(htmlPath);
 }
 
 function registerIpcHandlers(): void {
@@ -565,15 +858,78 @@ function registerIpcHandlers(): void {
     };
   });
 
+  ipcMain.handle('LiteLoader.anti_recall.openRecallViewer', async () => {
+    openRecallViewerWindow();
+  });
+
+  ipcMain.handle('LiteLoader.anti_recall.getRecalledPage', async (_event, req: ViewerPageRequest = {}) => {
+    if (config.saveDb) await ensureStorageReady();
+    return await queryRecalledPage({
+      req,
+      recalledCache,
+      saveDb: config.saveDb,
+      effectiveStorage,
+      levelDb,
+      jsonDb,
+      imagesDir,
+    });
+  });
+
+  ipcMain.handle('LiteLoader.anti_recall.openMediaFile', async (_event, filePath: string) => {
+    try {
+      if (!filePath || typeof filePath !== 'string' || !fs.existsSync(filePath)) {
+        return { ok: false, error: '文件不存在或已被清理' };
+      }
+      const err = await shell.openPath(filePath);
+      return err ? { ok: false, error: err } : { ok: true };
+    } catch (e: any) {
+      return { ok: false, error: e?.message ?? String(e) };
+    }
+  });
+
+  ipcMain.handle('LiteLoader.anti_recall.revealMediaFile', async (_event, filePath: string) => {
+    try {
+      if (!filePath || typeof filePath !== 'string' || !fs.existsSync(filePath)) {
+        return { ok: false, error: '文件不存在或已被清理' };
+      }
+      shell.showItemInFolder(filePath);
+      return { ok: true };
+    } catch (e: any) {
+      return { ok: false, error: e?.message ?? String(e) };
+    }
+  });
+
+  ipcMain.handle('LiteLoader.anti_recall.deleteRecalledRecord', async (_event, msgId: string) => {
+    const id = String(msgId ?? '');
+    if (!id) return { ok: false };
+    const idx = recalledCache.findIndex(x => x.id === id);
+    if (idx !== -1) recalledCache.splice(idx, 1);
+
+    if (config.saveDb) {
+      await ensureStorageReady();
+      if (effectiveStorage === 'level' && levelDb) {
+        try {
+          await levelDb.del(id);
+        } catch {
+          // ignore
+        }
+      } else if (jsonDb && id in jsonDb) {
+        delete jsonDb[id];
+        flushJsonDb();
+      }
+    }
+    return { ok: true };
+  });
+
   ipcMain.handle('LiteLoader.anti_recall.saveConfig', async (_event, newConfig: AntiRecallConfig) => {
     const prevStorage = config.dbStorageType;
-    config = newConfig;
+    config = { ...DEFAULT_CONFIG, ...newConfig };
 
-    if (newConfig.dbStorageType !== 'ldb' && prevStorage === 'ldb') closeLevelDb();
-    updateImageSaveDir();
+    if (config.dbStorageType !== 'ldb' && prevStorage === 'ldb') closeLevelDb();
+    syncImageRecoveryConfig();
     broadcast('LiteLoader.anti_recall.mainWindow.repatchCss');
 
-    fs.writeFileSync(configPath, JSON.stringify(newConfig, null, 2), 'utf-8');
+    fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8');
   });
 
   ipcMain.handle('LiteLoader.anti_recall.clearDb', async () => {
@@ -588,6 +944,7 @@ function registerIpcHandlers(): void {
     if (res.response !== 0) return;
 
     jsonDb = {};
+    recalledCache.length = 0;
     try {
       if (levelDb) {
         await levelDb.clear();
@@ -627,6 +984,10 @@ async function init(): Promise<void> {
   if (config.mainColor == null) config.mainColor = '#ff6d6d';
   if (config.dbStorageType == null) config.dbStorageType = 'json';
   if (config.saveImagesToDataDir == null) config.saveImagesToDataDir = false;
+  if (config.preDownloadImages == null) config.preDownloadImages = false;
+  if (config.preDownloadVideos == null) config.preDownloadVideos = true;
+  if (config.videoPreDownloadMaxSizeMB == null) config.videoPreDownloadMaxSizeMB = 50;
+  if (config.rkeyServerUrl == null) config.rkeyServerUrl = '';
   if (config.enableShadow == null) config.enableShadow = true;
   if (config.enableTip == null) config.enableTip = true;
   if (config.enablePeriodicCleanup == null) config.enablePeriodicCleanup = true;
@@ -635,7 +996,7 @@ async function init(): Promise<void> {
 
   fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8');
 
-  updateImageSaveDir();
+  syncImageRecoveryConfig();
   registerIpcHandlers();
   await initStorageIfNeeded();
 

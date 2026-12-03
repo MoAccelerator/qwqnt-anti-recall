@@ -6,6 +6,10 @@ interface AntiRecallConfig {
   saveDb: boolean;
   dbStorageType: DbStorageType;
   saveImagesToDataDir: boolean;
+  preDownloadImages: boolean;
+  preDownloadVideos: boolean;
+  videoPreDownloadMaxSizeMB: number;
+  rkeyServerUrl: string;
   enableShadow: boolean;
   enableTip: boolean;
   isAntiRecallSelfMsg: boolean;
@@ -26,6 +30,10 @@ const DEFAULT_CONFIG: AntiRecallConfig = {
   saveDb: false,
   dbStorageType: 'json',
   saveImagesToDataDir: false,
+  preDownloadImages: false,
+  preDownloadVideos: true,
+  videoPreDownloadMaxSizeMB: 50,
+  rkeyServerUrl: '',
   enableShadow: true,
   enableTip: true,
   isAntiRecallSelfMsg: false,
@@ -87,7 +95,10 @@ async function renderSettings(container: HTMLDivElement): Promise<void> {
             <setting-list data-direction="column">
               <setting-item data-direction="row">
                 <setting-text>操作</setting-text>
-                <button id="clearDb" class="q-button q-button--small q-button--secondary">清空已储存的撤回消息</button>
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <button id="openRecallViewer" class="q-button q-button--small q-button--primary">查看撤回消息</button>
+                  <button id="clearDb" class="q-button q-button--small q-button--secondary">清空已储存的撤回消息</button>
+                </div>
               </setting-item>
 
               <setting-item data-direction="row">
@@ -115,10 +126,51 @@ async function renderSettings(container: HTMLDivElement): Promise<void> {
               <setting-item data-direction="row">
                 <div style="width:90%;">
                   <setting-text>是否将撤回图片保存到数据目录</setting-text>
-                  <span class="secondary-text">开启后，撤回消息中的图片会额外复制到数据目录的 images 子文件夹。</span>
+                  <span class="secondary-text">开启后，撤回消息中的图片会额外备份到数据目录的 images 子文件夹，并在缓存清理后优先自动恢复。</span>
                 </div>
                 <div id="switchSaveImages" class="q-switch">
                   <span class="q-switch__handle"></span>
+                </div>
+              </setting-item>
+
+              <setting-item data-direction="row">
+                <div style="width:90%;">
+                  <setting-text>收到图片消息时自动预下载</setting-text>
+                  <span class="secondary-text">可选。开启后会在后台通过 QQNT 原生内核提前缓存新收到的图片，提升对方秒撤回或未点开会话时的加载成功率。</span>
+                </div>
+                <div id="switchPreDownloadImages" class="q-switch">
+                  <span class="q-switch__handle"></span>
+                </div>
+              </setting-item>
+
+              <setting-item data-direction="row">
+                <div style="width:90%;">
+                  <setting-text>收到视频消息时自动预下载（防撤回未点开视频）</setting-text>
+                  <span class="secondary-text">开启后会在新视频到达时通过 QQNT 原生内核自动预下载到本地，未点开即被撤回也可正常播放，重启 QQ 后仍保留视频封面。</span>
+                </div>
+                <div id="switchPreDownloadVideos" class="q-switch">
+                  <span class="q-switch__handle"></span>
+                </div>
+              </setting-item>
+
+              <setting-item id="videoPreDownloadMaxSizeRow" data-direction="row">
+                <div style="width:70%;">
+                  <setting-text>视频预下载大小上限（MB）</setting-text>
+                  <span class="secondary-text">超过该大小的视频不自动预下载（撤回后仍保留封面）；填 0 表示不限制大小，修改自动保存并立即生效。</span>
+                </div>
+                <div style="width:28%;pointer-events: auto;margin-left:10px;display:flex;align-items:center;justify-content:flex-end;gap:4px;">
+                  <input id="videoPreDownloadMaxSizeInput" min="0" max="4096" maxlength="4" class="text_color path-input" style="width:84px;margin-right:0;padding:4px 8px;" type="number" value="${currentConfig.videoPreDownloadMaxSizeMB ?? 50}"/>
+                  <span>MB</span>
+                </div>
+              </setting-item>
+
+              <setting-item data-direction="row">
+                <div style="width:55%;">
+                  <setting-text>自定义 RKey 接口地址（可选兜底）</setting-text>
+                  <span class="secondary-text">默认优先使用 QQNT 原生内核下载（无需配置）。仅在原生下载失败时作为兜底，支持标准 JSON 与 NapCat nc_get_rkey 格式。</span>
+                </div>
+                <div style="width:43%;pointer-events: auto;margin-left:10px;display:flex;">
+                  <input id="rkeyServerUrlInput" class="text_color path-input" style="width:100%;margin-right:0;padding:4px 8px;" type="text" placeholder="留空仅使用原生内核与默认兜底" value="${(currentConfig.rkeyServerUrl ?? '').replace(/"/g, '&quot;')}"/>
                 </div>
               </setting-item>
 
@@ -226,6 +278,11 @@ async function renderSettings(container: HTMLDivElement): Promise<void> {
   const menu = new DOMParser().parseFromString(html, 'text/html').querySelector('plugin-menu');
   if (!menu) return;
 
+  const openViewerBtn = menu.querySelector<HTMLButtonElement>('#openRecallViewer');
+  openViewerBtn?.addEventListener('click', async () => {
+    await window.anti_recall.openRecallViewer();
+  });
+
   const clearBtn = menu.querySelector<HTMLButtonElement>('#clearDb');
   clearBtn?.addEventListener('click', async () => {
     await window.anti_recall.clearDb();
@@ -296,6 +353,62 @@ async function renderSettings(container: HTMLDivElement): Promise<void> {
       const next = !switchSaveImages.classList.contains('is-active');
       setSwitchActive(switchSaveImages, next);
       currentConfig.saveImagesToDataDir = next;
+      await window.anti_recall.saveConfig(currentConfig);
+    });
+  }
+
+  const switchPreDownloadImages = menu.querySelector<HTMLElement>('#switchPreDownloadImages');
+  if (switchPreDownloadImages) {
+    setSwitchActive(switchPreDownloadImages, currentConfig.preDownloadImages === true);
+    switchPreDownloadImages.addEventListener('click', async () => {
+      const next = !switchPreDownloadImages.classList.contains('is-active');
+      setSwitchActive(switchPreDownloadImages, next);
+      currentConfig.preDownloadImages = next;
+      await window.anti_recall.saveConfig(currentConfig);
+    });
+  }
+
+  const switchPreDownloadVideos = menu.querySelector<HTMLElement>('#switchPreDownloadVideos');
+  const videoSizeRow = menu.querySelector<HTMLElement>('#videoPreDownloadMaxSizeRow');
+  const videoSizeInput = menu.querySelector<HTMLInputElement>('#videoPreDownloadMaxSizeInput');
+  if (switchPreDownloadVideos && videoSizeRow) {
+    const enabled = currentConfig.preDownloadVideos !== false;
+    setSwitchActive(switchPreDownloadVideos, enabled);
+    videoSizeRow.classList.toggle('hidden', !enabled);
+    switchPreDownloadVideos.addEventListener('click', async () => {
+      const next = !switchPreDownloadVideos.classList.contains('is-active');
+      setSwitchActive(switchPreDownloadVideos, next);
+      currentConfig.preDownloadVideos = next;
+      videoSizeRow.classList.toggle('hidden', !next);
+      await window.anti_recall.saveConfig(currentConfig);
+    });
+  }
+  if (videoSizeInput) {
+    videoSizeInput.value = String(currentConfig.videoPreDownloadMaxSizeMB ?? 50);
+    videoSizeInput.addEventListener('blur', async () => {
+      const v = Number.parseFloat(videoSizeInput.value);
+      if (!Number.isFinite(v) || v < 0 || v > 4096) {
+        alert('视频大小阈值输入有误（需在 0 ~ 4096 MB 之间），将不会保存');
+        videoSizeInput.value = String(currentConfig.videoPreDownloadMaxSizeMB ?? 50);
+        return;
+      }
+      currentConfig.videoPreDownloadMaxSizeMB = Math.floor(v);
+      videoSizeInput.value = String(currentConfig.videoPreDownloadMaxSizeMB);
+      await window.anti_recall.saveConfig(currentConfig);
+    });
+  }
+
+  const rkeyServerUrlInput = menu.querySelector<HTMLInputElement>('#rkeyServerUrlInput');
+  if (rkeyServerUrlInput) {
+    rkeyServerUrlInput.value = currentConfig.rkeyServerUrl ?? '';
+    rkeyServerUrlInput.addEventListener('blur', async () => {
+      const val = rkeyServerUrlInput.value.trim();
+      if (val && !/^https?:\/\//i.test(val)) {
+        alert('RKey 接口地址必须以 http:// 或 https:// 开头（或留空）');
+        rkeyServerUrlInput.value = currentConfig.rkeyServerUrl ?? '';
+        return;
+      }
+      currentConfig.rkeyServerUrl = val;
       await window.anti_recall.saveConfig(currentConfig);
     });
   }
@@ -413,7 +526,7 @@ async function applyCssFromConfig(): Promise<void> {
     .message-content-recalled-parent {
       border-radius: 10px;
       position: relative;
-      overflow: unset !important;
+      overflow: visible !important;
   `;
 
   if (currentConfig.enableShadow === true) {
@@ -431,12 +544,26 @@ async function applyCssFromConfig(): Promise<void> {
   css += `
     }
 
+    /* 精准解除被撤回消息内部（如文件卡片、图片/转发气泡）自带的 overflow 裁剪，不动外层滚动视口 */
+    .ml-item:has(.message-content-recalled-parent) .file-message--content,
+    .message-content-recalled-parent .file-message--content {
+      overflow: visible !important;
+    }
+
+    .forward-msg.message-content-recalled-parent,
+    .multi-forward-msg.message-content-recalled-parent {
+      border-radius: 10px;
+      margin: ${currentConfig.enableShadow === true ? '4px 3px 25px' : '4px 0px 15px'} !important;
+      ${currentConfig.enableShadow === true ? `box-shadow: 0px 0px 8px 5px ${currentConfig.mainColor} !important;` : ''}
+    }
+
     .recalledNoMargin { margin-top: 0px !important; }
 
     .message-content-recalled {
       position: absolute;
       top: calc(100% + 6px);
       left: 0;
+      z-index: 10;
       font-size: 12px;
       white-space: nowrap;
       background-color: var(--background-color-05);
@@ -512,12 +639,15 @@ async function markRecalledInView(): Promise<void> {
     if (!recalledIds.some(x => x === id)) continue;
 
     try {
+      const forwardEl = item.querySelector<HTMLElement>('.multi-forward-msg, .forward-msg');
       const a = item.querySelector<HTMLElement>(`div[id='${id}-msgContainerMsgContent']`);
       const b = item.querySelector<HTMLElement>(`div[id='${id}-msgContent']`);
       const c = item.querySelector<HTMLElement>(`div[id='ml-${id}']`)?.querySelector<HTMLElement>('.msg-content-container');
       const d = item.querySelector<HTMLElement>(`div[id='ark-msg-content-container_${id}']`);
 
-      if (a) {
+      if (forwardEl && !forwardEl.classList.contains('gray-tip-message')) {
+        await markRecalled(forwardEl);
+      } else if (a) {
         if (a.classList.contains('gray-tip-message')) continue;
         await markRecalled(a);
       } else if (b?.parentElement) {
@@ -542,6 +672,13 @@ async function markRecalledInView(): Promise<void> {
 }
 
 async function markRecalledById(msgId: string): Promise<void> {
+  const item = document.querySelector<HTMLElement>(`.ml-item[id='${msgId}']`);
+  const forwardEl = item?.querySelector<HTMLElement>('.multi-forward-msg, .forward-msg');
+  if (forwardEl && !forwardEl.classList.contains('gray-tip-message')) {
+    await markRecalled(forwardEl);
+    return;
+  }
+
   const t = document.getElementById(`${msgId}-msgContainerMsgContent`);
   const p = document.getElementById(`${msgId}-msgContent`);
   const r = document.getElementById(`ml-${msgId}`)?.querySelector<HTMLElement>('.msg-content-container');
@@ -572,18 +709,20 @@ async function markRecalledById(msgId: string): Promise<void> {
     return;
   }
 
-  const bySelector = document.querySelector<HTMLElement>(`.ml-item[id='${msgId}'] .msg-content-container`);
+  const bySelector = item?.querySelector<HTMLElement>('.msg-content-container') ??
+    item?.querySelector<HTMLElement>('.file-message--content');
   if (bySelector) await markRecalled(bySelector);
 }
 
 async function markRecalled(container: HTMLElement): Promise<void> {
   if (!container) return;
 
-  const existing = container.querySelector('.message-content-recalled');
-  if (existing) return;
+  const hasParentClass = container.classList.contains('message-content-recalled-parent');
+  const existingTip = container.querySelector('.message-content-recalled');
+  if (hasParentClass && (!currentConfig.enableTip || existingTip)) return;
 
   container.classList.add('message-content-recalled-parent');
-  if (currentConfig.enableTip === true) {
+  if (currentConfig.enableTip === true && !existingTip) {
     const tip = document.createElement('div');
     tip.innerText = '已撤回';
     tip.classList.add('message-content-recalled');

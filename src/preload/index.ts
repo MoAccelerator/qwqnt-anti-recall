@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('anti_recall', {
   getNowConfig: () => ipcRenderer.invoke('LiteLoader.anti_recall.getNowConfig'),
   getStorageStatus: () => ipcRenderer.invoke('LiteLoader.anti_recall.getStorageStatus'),
   saveConfig: (newConfig: unknown) => ipcRenderer.invoke('LiteLoader.anti_recall.saveConfig', newConfig),
+  openRecallViewer: () => ipcRenderer.invoke('LiteLoader.anti_recall.openRecallViewer'),
 
   repatchCss: (callback: () => void) => ipcRenderer.on('LiteLoader.anti_recall.mainWindow.repatchCss', callback),
   recallTip: (callback: (_event: unknown, msgId: string) => void) =>
